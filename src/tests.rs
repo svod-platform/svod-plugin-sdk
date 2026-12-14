@@ -7,9 +7,12 @@ use std::{
 };
 
 use serde_json::json;
-use svod_plugin_protocol::v1::{
-    ConfigureResponse, HealthResponse, QueryResponse, SettingsSchemaResponse,
+use svod_plugin_protocol::v2::{
+    BatchQueryResult, ConfigureResponse, DeliveryResult, HealthResponse, QueryResponse,
+    SettingsSchemaResponse,
+    handlers_server::Handlers,
     plugin_server::{Plugin, PluginServer},
+    query_batch_server::QueryBatch,
 };
 use tokio::{net::UnixListener, sync::oneshot};
 use tokio_stream::wrappers::UnixListenerStream;
@@ -18,6 +21,20 @@ use tonic::transport::{Server, server::Router};
 use super::*;
 
 const PRIVATE_DETAIL: &str = "private configuration detail";
+const TEST_TOKEN: &str = "test-call-token";
+
+fn check_scope<T>(request: &Request<T>, variant: &str) -> Result<(), Status> {
+    let token = request.metadata().get("x-asoc-call");
+    match variant {
+        "scoped" if token.and_then(|token| token.to_str().ok()) != Some(TEST_TOKEN) => {
+            Err(Status::permission_denied(PRIVATE_DETAIL))
+        }
+        "query-only" if token.is_some() => Err(Status::invalid_argument(
+            "query-only request carried callback metadata",
+        )),
+        _ => Ok(()),
+    }
+}
 
 #[derive(Default)]
 struct Observed {
@@ -100,6 +117,7 @@ impl Plugin for Peer {
         request: Request<QueryRequest>,
     ) -> Result<Response<QueryResponse>, Status> {
         check_deadline(&request)?;
+        check_scope(&request, &request.get_ref().variant)?;
         let query = request.into_inner();
         let rows_json = match query.name.as_str() {
             "echo" => {
@@ -128,6 +146,234 @@ impl Plugin for Peer {
         };
         Ok(Response::new(QueryResponse { rows_json }))
     }
+}
+
+struct BatchPeer;
+
+#[tonic::async_trait]
+impl QueryBatch for BatchPeer {
+    type QueryManyStream = tonic::codegen::BoxStream<BatchQueryResult>;
+
+    async fn query_many(
+        &self,
+        request: Request<BatchQueryRequest>,
+    ) -> Result<Response<Self::QueryManyStream>, Status> {
+        check_deadline(&request)?;
+        check_scope(&request, &request.get_ref().variant)?;
+        let query = request.into_inner();
+        let size = query.args_json.len();
+        let mut results = Vec::new();
+        for args in query.args_json {
+            let args: Value = serde_json::from_slice(&args)
+                .map_err(|_| Status::invalid_argument("invalid JSON"))?;
+            let outcome = match args["key"].as_i64() {
+                Some(0) => Outcome::Failed(true),
+                Some(-1) => Outcome::RowsJson(b"[null]".to_vec()),
+                _ => Outcome::RowsJson(
+                    serde_json::to_vec(&json!([{"key":args["key"],"size":size}]))
+                        .map_err(|_| Status::internal("encoding error"))?,
+                ),
+            };
+            results.push(Ok(BatchQueryResult {
+                outcome: Some(outcome),
+            }));
+        }
+        match query.variant.as_str() {
+            "short" => {
+                results.pop();
+            }
+            "extra" => results.push(Ok(BatchQueryResult {
+                outcome: Some(Outcome::RowsJson(b"[]".to_vec())),
+            })),
+            _ => {}
+        }
+        Ok(Response::new(Box::pin(tokio_stream::iter(results))))
+    }
+}
+
+struct HandlerPeer;
+
+#[tonic::async_trait]
+impl Handlers for HandlerPeer {
+    async fn describe(
+        &self,
+        request: Request<DescribeHandlersRequest>,
+    ) -> Result<Response<HandlerList>, Status> {
+        check_deadline(&request)?;
+        check_scope(&request, "query-only")?;
+        Ok(Response::new(HandlerList {
+            commands: vec!["run".into()],
+            topics: vec!["on_indexed".into()],
+            ..Default::default()
+        }))
+    }
+
+    async fn handle(&self, request: Request<Delivery>) -> Result<Response<DeliveryResult>, Status> {
+        check_deadline(&request)?;
+        check_scope(&request, "scoped")?;
+        let delivery = request.into_inner();
+        let payload = serde_json::from_slice::<Value>(&delivery.payload_json)
+            .map_err(|_| Status::invalid_argument("invalid delivery payload"))?;
+        let result_json = encode_json(&json!({
+            "kind": delivery.kind, "id": delivery.id, "source": delivery.source,
+            "handler": delivery.name, "version": delivery.version, "topic": delivery.topic,
+            "depth": delivery.depth, "payload": payload
+        }))
+        .map_err(|_| Status::resource_exhausted("delivery result too large"))?;
+        Ok(Response::new(DeliveryResult { result_json }))
+    }
+}
+
+#[tokio::test]
+async fn scoped_calls_send_callback_metadata_and_query_only_calls_do_not() -> Result<()> {
+    let (process, _, _shutdown) = peer_with(false, |peer| {
+        server::plugin(peer)
+            .add_service(server::query_batch(BatchPeer))
+            .add_service(server::handlers(HandlerPeer))
+    })
+    .await?;
+    let client = start(process).await?;
+    let handlers = client.describe_handlers().await?;
+    assert_eq!(handlers.commands, ["run"]);
+    assert_eq!(handlers.topics, ["on_indexed"]);
+    let args = json!({"key": 1});
+    assert_eq!(
+        client.query("echo", "query-only", 1, &args).await?,
+        std::slice::from_ref(&args)
+    );
+    assert_eq!(
+        client
+            .query_scoped("echo", "scoped", 1, &args, TEST_TOKEN)
+            .await?,
+        std::slice::from_ref(&args)
+    );
+
+    for result in [
+        client
+            .query_batch("echo", "query-only", 1, &[&args])
+            .await?,
+        client
+            .query_batch_scoped("echo", "scoped", 1, &[&args], TEST_TOKEN)
+            .await?,
+    ] {
+        let rows = result.into_iter().collect::<Result<Vec<_>>>()?;
+        assert_eq!(rows, [vec![json!({"key": 1, "size": 1})]]);
+    }
+
+    let delivery = Delivery {
+        kind: Kind::Event as i32,
+        id: "event-1".into(),
+        source: "demo".into(),
+        name: "on_indexed".into(),
+        payload_json: encode_json(&args)?,
+        version: 3,
+        topic: "user.indexed".into(),
+        depth: 2,
+    };
+    assert_eq!(
+        client.deliver(delivery.clone(), TEST_TOKEN).await?,
+        json!({
+            "kind": 2, "id": "event-1", "source": "demo", "handler": "on_indexed",
+            "version": 3, "topic": "user.indexed", "depth": 2, "payload": args
+        })
+    );
+    let token = call_token(TEST_TOKEN)?;
+    for (version, topic) in [(0, "user.indexed"), (3, ""), (3, "  ")] {
+        let invalid = Delivery {
+            version,
+            topic: topic.into(),
+            ..delivery.clone()
+        };
+        assert!(
+            matches!(client.deliver(invalid.clone(), TEST_TOKEN).await, Err(error)
+                if error.downcast_ref::<Status>().map(Status::code) == Some(Code::InvalidArgument))
+        );
+        let raw = scoped_request(invalid, RPC_TIMEOUT, Some(&token));
+        assert!(matches!(client.handlers().handle(raw).await, Err(status)
+                if status.code() == Code::InvalidArgument));
+    }
+    let unscoped = request(delivery.clone(), RPC_TIMEOUT);
+    assert!(
+        matches!(client.handlers().handle(unscoped).await, Err(status)
+            if status.code() == Code::Unauthenticated)
+    );
+    let expired = "expired-test-call";
+    let batch = client
+        .query_batch_scoped("echo", "scoped", 1, &[&args], expired)
+        .await?;
+    let Err(query_error) = client
+        .query_scoped("echo", "scoped", 1, &args, expired)
+        .await
+    else {
+        bail!("an expired query unexpectedly succeeded");
+    };
+    let Err(batch_error) = batch.into_iter().collect::<Result<Vec<_>>>() else {
+        bail!("an expired batch unexpectedly succeeded");
+    };
+    let Err(delivery_error) = client.deliver(delivery, expired).await else {
+        bail!("an expired delivery unexpectedly succeeded");
+    };
+    for error in [query_error, batch_error, delivery_error] {
+        assert_eq!(
+            error.downcast_ref::<Status>().map(Status::code),
+            Some(Code::PermissionDenied)
+        );
+        assert!(!format!("{error:#}").contains(PRIVATE_DETAIL));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn wire_batch_demultiplexes_and_rejects_bad_stream_cardinality() -> Result<()> {
+    let (process, _, _shutdown) = peer_with(false, |peer| {
+        server::plugin(peer).add_service(server::query_batch(BatchPeer))
+    })
+    .await?;
+    let client = start(process).await?;
+    let args = [
+        json!({"key":2}),
+        json!({"key":0}),
+        json!({"key":-1}),
+        json!({"key":1}),
+    ];
+    let refs = args.each_ref();
+    let mut replies = client
+        .query_batch("echo", "bulk", 1, &refs)
+        .await?
+        .into_iter();
+    assert_eq!(
+        replies.next().context("missing key 2")??,
+        vec![json!({"key":2,"size":4})]
+    );
+    assert!(replies.next().context("missing failed key")?.is_err());
+    assert!(replies.next().context("missing malformed key")?.is_err());
+    assert_eq!(
+        replies.next().context("missing key 1")??,
+        vec![json!({"key":1,"size":4})]
+    );
+    assert!(replies.next().is_none());
+
+    for variant in ["short", "extra"] {
+        let replies = client.query_batch("echo", variant, 1, &refs).await?;
+        assert_eq!(replies.len(), refs.len());
+        assert!(replies.into_iter().all(|result| result.is_err()));
+    }
+
+    let pad = "a".repeat(MAX_MESSAGE_BYTES * 3 / 5);
+    let args = [json!({"key":7, "pad":pad}), json!({"key":8, "pad":pad})];
+    let replies = client
+        .query_batch("echo", "bulk", 1, &args.each_ref())
+        .await?
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        replies,
+        vec![
+            vec![json!({"key":7,"size":1})],
+            vec![json!({"key":8,"size":1})]
+        ]
+    );
+    Ok(())
 }
 
 async fn peer(fail_handshake: bool) -> Result<(PluginProcess, Arc<Observed>, oneshot::Sender<()>)> {
@@ -160,7 +406,15 @@ async fn peer_with(
             let _ = stopped.await;
         },
     ));
-    Ok((PluginProcess { child, dir }, state, shutdown))
+    Ok((
+        PluginProcess {
+            child,
+            dir,
+            host: None,
+        },
+        state,
+        shutdown,
+    ))
 }
 
 async fn start(process: PluginProcess) -> Result<Client> {
@@ -178,9 +432,9 @@ async fn start(process: PluginProcess) -> Result<Client> {
 fn rejects_each_incompatible_handshake_field() {
     for (protocol_version, package, version, expected) in [
         (0, "demo", "0.1.0", "protocol version mismatch"),
-        (2, "demo", "0.1.0", "protocol version mismatch"),
-        (1, "other", "0.1.0", "package mismatch"),
-        (1, "demo", "0.2.0", "version mismatch"),
+        (1, "demo", "0.1.0", "protocol version mismatch"),
+        (2, "other", "0.1.0", "package mismatch"),
+        (2, "demo", "0.2.0", "version mismatch"),
     ] {
         let reply = HandshakeResponse {
             protocol_version,
@@ -208,7 +462,11 @@ async fn startup_timeout_removes_socket_even_if_peer_never_replies() -> Result<(
     let path = dir.path().to_owned();
     let _socket = tokio::net::UnixListener::bind(path.join(SOCKET_NAME))?;
     let child = Command::new("/bin/sleep").arg("30").spawn()?;
-    let process = PluginProcess { child, dir };
+    let process = PluginProcess {
+        child,
+        dir,
+        host: None,
+    };
     let result = Client::start(
         process,
         "demo",
@@ -250,8 +508,10 @@ async fn server_limits_both_directions_at_the_protobuf_boundary() -> Result<()> 
         name: "at_limit".into(),
         ..Default::default()
     };
-    let padding =
-        MAX_MESSAGE_BYTES - query.encoded_len() - 1 - prost::length_delimiter_len(MAX_MESSAGE_BYTES);
+    let padding = MAX_MESSAGE_BYTES
+        - query.encoded_len()
+        - 1
+        - prost::length_delimiter_len(MAX_MESSAGE_BYTES);
     query.args_json.resize(padding, b' ');
     assert_eq!(query.encoded_len(), MAX_MESSAGE_BYTES);
     let reply = rpc
