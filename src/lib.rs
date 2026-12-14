@@ -26,6 +26,8 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
+pub mod server;
+
 const SOCKET_NAME: &str = "rpc.sock";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);

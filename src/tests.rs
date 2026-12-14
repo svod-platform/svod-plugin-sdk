@@ -13,7 +13,7 @@ use svod_plugin_protocol::v1::{
 };
 use tokio::{net::UnixListener, sync::oneshot};
 use tokio_stream::wrappers::UnixListenerStream;
-use tonic::transport::Server;
+use tonic::transport::{Server, server::Router};
 
 use super::*;
 
@@ -48,12 +48,7 @@ impl Plugin for Peer {
         if self.fail_handshake {
             return Err(Status::permission_denied(PRIVATE_DETAIL));
         }
-        Ok(Response::new(HandshakeResponse {
-            protocol_version: PROTOCOL_VERSION,
-            package: "demo".into(),
-            version: "0.1.0".into(),
-            hot_reload: true,
-        }))
+        Ok(server::handshake("demo", "0.1.0", true))
     }
 
     async fn configure(
@@ -136,24 +131,35 @@ impl Plugin for Peer {
 }
 
 async fn peer(fail_handshake: bool) -> Result<(PluginProcess, Arc<Observed>, oneshot::Sender<()>)> {
+    peer_with(fail_handshake, |peer| {
+        Server::builder().add_service(
+            PluginServer::new(peer)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES + 1),
+        )
+    })
+    .await
+}
+
+async fn peer_with(
+    fail_handshake: bool,
+    route: impl FnOnce(Peer) -> Router,
+) -> Result<(PluginProcess, Arc<Observed>, oneshot::Sender<()>)> {
     let dir = tempfile::tempdir_in("/tmp")?;
     let listener = UnixListener::bind(dir.path().join(SOCKET_NAME))?;
     let child = Command::new("/bin/sleep").arg("30").spawn()?;
     let state = Arc::new(Observed::default());
-    let service = PluginServer::new(Peer {
+    let router = route(Peer {
         fail_handshake,
         state: Arc::clone(&state),
-    })
-    .max_decoding_message_size(MAX_MESSAGE_BYTES)
-    .max_encoding_message_size(MAX_MESSAGE_BYTES + 1);
+    });
     let (shutdown, stopped) = oneshot::channel();
-    let _server = tokio::spawn(
-        Server::builder()
-            .add_service(service)
-            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), async {
-                let _ = stopped.await;
-            }),
-    );
+    let _server = tokio::spawn(router.serve_with_incoming_shutdown(
+        UnixListenerStream::new(listener),
+        async {
+            let _ = stopped.await;
+        },
+    ));
     Ok((PluginProcess { child, dir }, state, shutdown))
 }
 
@@ -229,6 +235,38 @@ async fn failed_handshake_is_redacted_and_does_not_configure_the_peer() -> Resul
     assert!(!error.contains(PRIVATE_DETAIL));
     assert!(!state.configured.load(Ordering::Relaxed));
     assert!(!dir.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_limits_both_directions_at_the_protobuf_boundary() -> Result<()> {
+    let (process, _, _shutdown) = peer_with(false, server::plugin).await?;
+    let client = start(process).await?;
+    // Give the client a larger limit so only the server can reject these messages.
+    let mut rpc = PluginClient::new(client.channel.clone())
+        .max_encoding_message_size(MAX_MESSAGE_BYTES + 1)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES + 1);
+    let mut query = QueryRequest {
+        name: "at_limit".into(),
+        ..Default::default()
+    };
+    let padding =
+        MAX_MESSAGE_BYTES - query.encoded_len() - 1 - prost::length_delimiter_len(MAX_MESSAGE_BYTES);
+    query.args_json.resize(padding, b' ');
+    assert_eq!(query.encoded_len(), MAX_MESSAGE_BYTES);
+    let reply = rpc
+        .query(request(query.clone(), RPC_TIMEOUT))
+        .await?
+        .into_inner();
+    assert_eq!(reply.encoded_len(), MAX_MESSAGE_BYTES);
+
+    query.args_json.push(b' ');
+    assert!(rpc.query(request(query, RPC_TIMEOUT)).await.is_err());
+    let query = QueryRequest {
+        name: "over_limit".into(),
+        ..Default::default()
+    };
+    assert!(rpc.query(request(query, RPC_TIMEOUT)).await.is_err());
     Ok(())
 }
 

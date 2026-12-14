@@ -1,0 +1,152 @@
+use std::{env, sync::OnceLock};
+
+use anyhow::{Context, Result};
+use svod_plugin_protocol::{
+    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, SOCKET_ENV,
+    v1::{
+        ConfigureResponse, HandshakeResponse,
+        object_store_server::{ObjectStore, ObjectStoreServer},
+        plugin_server::{Plugin, PluginServer},
+    },
+};
+use tokio::net::UnixListener;
+use tokio_stream::wrappers::UnixListenerStream;
+use tonic::{
+    Response, Status,
+    transport::{Server, server::Router},
+};
+
+pub fn handshake(package: &str, version: &str, hot_reload: bool) -> Response<HandshakeResponse> {
+    Response::new(HandshakeResponse {
+        protocol_version: PROTOCOL_VERSION,
+        package: package.into(),
+        version: version.into(),
+        hot_reload,
+    })
+}
+
+pub fn plugin(service: impl Plugin) -> Router {
+    Server::builder().add_service(
+        PluginServer::new(service)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES),
+    )
+}
+
+pub fn object_store<T: ObjectStore>(service: T) -> ObjectStoreServer<T> {
+    ObjectStoreServer::new(service)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
+pub async fn serve(router: Router) -> Result<()> {
+    let socket = env::var_os(SOCKET_ENV).context("ASOC_PLUGIN_SOCKET is required")?;
+    let listener = UnixListener::bind(socket).context("bind plugin socket")?;
+    router
+        .serve_with_incoming(UnixListenerStream::new(listener))
+        .await?;
+    Ok(())
+}
+
+pub fn validate_connection_id(id: &str) -> Result<(), Status> {
+    if id.is_empty() || id.len() > 64 {
+        return Err(Status::invalid_argument("connection ID must be 1–64 bytes"));
+    }
+    Ok(())
+}
+
+pub struct ConnectionSlot<T>(OnceLock<Connection<T>>);
+
+impl<T> Default for ConnectionSlot<T> {
+    fn default() -> Self {
+        Self(OnceLock::new())
+    }
+}
+
+impl<T> ConnectionSlot<T> {
+    pub fn get(&self) -> Option<&Connection<T>> {
+        self.0.get()
+    }
+
+    pub fn require(&self) -> Result<&Connection<T>, Status> {
+        self.get()
+            .ok_or_else(|| Status::failed_precondition("connection has not been configured"))
+    }
+
+    pub fn matching(&self, id: &str) -> Result<&Connection<T>, Status> {
+        let connection = self.get().ok_or_else(connection_mismatch)?;
+        connection.check_id(id)?;
+        Ok(connection)
+    }
+
+    pub fn check_unconfigured(&self) -> Result<(), Status> {
+        if self.get().is_some() {
+            return Err(already_configured());
+        }
+        Ok(())
+    }
+
+    /// Publish settings after successful initial validation. Validate the ID first.
+    pub fn configure(&self, id: String, state: T) -> Result<Response<ConfigureResponse>, Status> {
+        self.0
+            .set(Connection { id, state })
+            .map_err(|_| already_configured())?;
+        Ok(Response::new(ConfigureResponse {}))
+    }
+}
+
+pub struct Connection<T> {
+    id: String,
+    pub state: T,
+}
+
+impl<T> Connection<T> {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn check_id(&self, id: &str) -> Result<(), Status> {
+        if self.id != id {
+            return Err(connection_mismatch());
+        }
+        Ok(())
+    }
+}
+
+fn connection_mismatch() -> Status {
+    Status::invalid_argument("connection ID does not match")
+}
+
+fn already_configured() -> Status {
+    Status::already_exists("connection is already configured")
+}
+
+/// Keep this value under the same lock as the active settings.
+pub struct Sequenced<T> {
+    sequence: u64,
+    pub value: T,
+}
+
+impl<T> Sequenced<T> {
+    pub fn initial(value: T) -> Self {
+        Self { sequence: 0, value }
+    }
+
+    pub fn check_sequence(&self, sequence: u64) -> Result<(), Status> {
+        if sequence <= self.sequence {
+            return Err(Status::invalid_argument("stale settings sequence"));
+        }
+        Ok(())
+    }
+
+    /// Recheck under the write lock so a newer update can win while validation runs.
+    pub fn replace(
+        &mut self,
+        sequence: u64,
+        value: T,
+    ) -> Result<Response<ConfigureResponse>, Status> {
+        self.check_sequence(sequence)?;
+        *self = Self { sequence, value };
+        Ok(Response::new(ConfigureResponse {}))
+    }
+}
