@@ -1,0 +1,22 @@
+[package]
+name = "svod-plugin-sdk"
+version = "0.1.0"
+edition = "2024"
+description = "Клиент динамических плагинов СВОД для Rust."
+repository = "https://github.com/svod-platform/svod-plugin-sdk"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]
+anyhow = "1"
+prost = "0.14"
+serde_json = "1"
+svod-plugin-protocol = { path = "../svod-plugin-protocol", version = "0.1.0" }
+tempfile = "3.10"
+tokio = { version = "1", features = ["full"] }
+tonic = "0.14.10"
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
