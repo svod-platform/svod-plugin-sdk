@@ -13,10 +13,13 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use prost::Message;
 use serde_json::Value;
 use svod_plugin_protocol::{
-    MAX_MESSAGE_BYTES, PROTOCOL_VERSION, SOCKET_ENV,
-    v1::{
-        ConfigureRequest, HandshakeRequest, HandshakeResponse, HealthRequest, QueryRequest,
-        SettingsSchemaRequest, object_store_client::ObjectStoreClient, plugin_client::PluginClient,
+    MAX_MESSAGE_BYTES, MAX_QUERY_BATCH_SIZE, PROTOCOL_VERSION, SOCKET_ENV,
+    v2::{
+        BatchQueryRequest, ConfigureRequest, Delivery, DescribeHandlersRequest, HandlerList,
+        HandshakeRequest, HandshakeResponse, HealthRequest, QueryRequest, SettingsSchemaRequest,
+        batch_query_result::Outcome, delivery::Kind, handlers_client::HandlersClient,
+        host_server::Host, object_store_client::ObjectStoreClient, plugin_client::PluginClient,
+        query_batch_client::QueryBatchClient,
     },
 };
 use tempfile::TempDir;
@@ -26,7 +29,11 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 
+mod host;
 pub mod server;
+
+pub use host::HostClient;
+use host::{CallToken, HOST_SOCKET_ENV, HOST_SOCKET_NAME, HostTask, call_token, scoped_request};
 
 const SOCKET_NAME: &str = "rpc.sock";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -70,7 +77,20 @@ impl Client {
         config: &Value,
     ) -> Result<Self> {
         let configure = configuration_request(connection, config, 0)?;
-        let process = PluginProcess::launch(executable)?;
+        let process = PluginProcess::launch(executable, |_| Ok(None))?;
+        Self::start(process, package, version, configure, STARTUP_TIMEOUT).await
+    }
+
+    pub async fn launch_with_host(
+        executable: &Path,
+        package: &str,
+        version: &str,
+        connection: &str,
+        config: &Value,
+        host: impl Host,
+    ) -> Result<Self> {
+        let configure = configuration_request(connection, config, 0)?;
+        let process = PluginProcess::launch(executable, |dir| HostTask::bind(dir, host).map(Some))?;
         Self::start(process, package, version, configure, STARTUP_TIMEOUT).await
     }
 
@@ -170,12 +190,37 @@ impl Client {
         Ok(schema)
     }
 
+    /// Runs a query without callback rights. Use `query_scoped` to grant an invocation scope.
     pub async fn query(
         &self,
         name: &str,
         variant: &str,
         version: u32,
         args: &Value,
+    ) -> Result<Vec<Value>> {
+        self.query_impl(name, variant, version, args, None).await
+    }
+
+    pub async fn query_scoped(
+        &self,
+        name: &str,
+        variant: &str,
+        version: u32,
+        args: &Value,
+        token: &str,
+    ) -> Result<Vec<Value>> {
+        let token = call_token(token)?;
+        self.query_impl(name, variant, version, args, Some(&token))
+            .await
+    }
+
+    async fn query_impl(
+        &self,
+        name: &str,
+        variant: &str,
+        version: u32,
+        args: &Value,
+        token: Option<&CallToken>,
     ) -> Result<Vec<Value>> {
         ensure!(
             args.is_object(),
@@ -194,18 +239,196 @@ impl Client {
         let mut rpc = self.rpc.clone();
         let response = timeout(
             self.rpc_timeout,
-            rpc.query(request(query, self.rpc_timeout)),
+            rpc.query(scoped_request(query, self.rpc_timeout, token)),
         )
         .await
         .context("plugin query timed out")?;
-        let response = rpc_result(response)?;
-        let rows: Vec<Value> = serde_json::from_slice(&response.rows_json)
-            .map_err(|_| anyhow!("plugin query reply must be a JSON array"))?;
+        let response = if token.is_some() {
+            scoped_rpc_result(response)?
+        } else {
+            rpc_result(response)?
+        };
+        decode_rows(&response.rows_json)
+    }
+
+    /// Sends bounded batches; returns one result per input in the same order.
+    /// Runs a batch without callback rights. Use `query_batch_scoped` to grant an invocation scope.
+    pub async fn query_batch(
+        &self,
+        name: &str,
+        variant: &str,
+        version: u32,
+        args: &[&Value],
+    ) -> Result<Vec<Result<Vec<Value>>>> {
+        self.query_batch_impl(name, variant, version, args, None)
+            .await
+    }
+
+    pub async fn query_batch_scoped(
+        &self,
+        name: &str,
+        variant: &str,
+        version: u32,
+        args: &[&Value],
+        token: &str,
+    ) -> Result<Vec<Result<Vec<Value>>>> {
+        let token = call_token(token)?;
+        self.query_batch_impl(name, variant, version, args, Some(&token))
+            .await
+    }
+
+    async fn query_batch_impl(
+        &self,
+        name: &str,
+        variant: &str,
+        version: u32,
+        args: &[&Value],
+        token: Option<&CallToken>,
+    ) -> Result<Vec<Result<Vec<Value>>>> {
         ensure!(
-            rows.iter().all(Value::is_object),
-            "plugin query rows must be JSON objects"
+            args.len() <= MAX_QUERY_BATCH_SIZE,
+            "plugin query batch exceeds key limit"
         );
-        Ok(rows)
+        let mut batch = BatchQueryRequest {
+            name: name.into(),
+            variant: variant.into(),
+            version,
+            args_json: Vec::new(),
+        };
+        let header_len = batch.encoded_len();
+        let mut batch_len = header_len;
+        let mut results = Vec::with_capacity(args.len());
+        for arg in args {
+            let encoded = arg.is_object().then(|| encode_json(arg)).transpose();
+            let (json, len) = match encoded {
+                Ok(Some(json)) => {
+                    let len = 1 + prost::length_delimiter_len(json.len()) + json.len();
+                    (json, len)
+                }
+                _ => (Vec::new(), MAX_MESSAGE_BYTES + 1),
+            };
+            if batch_len + len > MAX_MESSAGE_BYTES {
+                self.flush_query_batch(&mut batch, &mut results, token)
+                    .await;
+                batch_len = header_len;
+            }
+            if batch_len + len > MAX_MESSAGE_BYTES {
+                results.push(Err(anyhow!(
+                    "plugin query must be a JSON object within the message limit"
+                )));
+            } else {
+                batch_len += len;
+                batch.args_json.push(json);
+            }
+        }
+        self.flush_query_batch(&mut batch, &mut results, token)
+            .await;
+        Ok(results)
+    }
+
+    async fn flush_query_batch(
+        &self,
+        batch: &mut BatchQueryRequest,
+        results: &mut Vec<Result<Vec<Value>>>,
+        token: Option<&CallToken>,
+    ) {
+        let count = batch.args_json.len();
+        if count == 0 {
+            return;
+        }
+        let query = BatchQueryRequest {
+            name: batch.name.clone(),
+            variant: batch.variant.clone(),
+            version: batch.version,
+            args_json: std::mem::take(&mut batch.args_json),
+        };
+        let reply = timeout(self.rpc_timeout, self.read_query_batch(query, count, token)).await;
+        match reply {
+            Ok(Ok(items)) => results.extend(items),
+            failed => {
+                let code = match failed {
+                    Ok(Err(error)) if token.is_some() => {
+                        error.downcast_ref::<Status>().map(Status::code)
+                    }
+                    _ => None,
+                };
+                results.extend((0..count).map(|_| {
+                    Err(match code {
+                        Some(code) => scoped_rpc_error(code),
+                        None => anyhow!("plugin query batch failed"),
+                    })
+                }));
+            }
+        }
+    }
+
+    async fn read_query_batch(
+        &self,
+        query: BatchQueryRequest,
+        count: usize,
+        token: Option<&CallToken>,
+    ) -> Result<Vec<Result<Vec<Value>>>> {
+        let mut rpc = QueryBatchClient::new(self.channel.clone())
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES);
+        let response = rpc
+            .query_many(scoped_request(query, self.rpc_timeout, token))
+            .await;
+        let mut stream = if token.is_some() {
+            scoped_rpc_result(response)?
+        } else {
+            rpc_result(response)?
+        };
+        let mut results = Vec::with_capacity(count);
+        while let Some(item) = stream.message().await? {
+            ensure!(
+                results.len() < count,
+                "plugin returned excess batch results"
+            );
+            results.push(match item.outcome {
+                Some(Outcome::RowsJson(json)) => decode_rows(&json),
+                Some(Outcome::Failed(true)) => Err(anyhow!("plugin query failed")),
+                _ => Err(anyhow!("plugin query batch entry has no outcome")),
+            });
+        }
+        ensure!(results.len() == count, "plugin omitted batch results");
+        Ok(results)
+    }
+
+    fn handlers(&self) -> HandlersClient<Channel> {
+        HandlersClient::new(self.channel.clone())
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+    }
+
+    pub async fn describe_handlers(&self) -> Result<HandlerList> {
+        let response = timeout(
+            self.rpc_timeout,
+            self.handlers()
+                .describe(request(DescribeHandlersRequest {}, self.rpc_timeout)),
+        )
+        .await
+        .context("plugin handler discovery timed out")?;
+        rpc_result(response)
+    }
+
+    pub async fn deliver(&self, delivery: Delivery, token: &str) -> Result<Value> {
+        let token = call_token(token)?;
+        validate_delivery(&delivery)?;
+        ensure!(
+            delivery.encoded_len() <= MAX_MESSAGE_BYTES,
+            "plugin delivery exceeds message limit"
+        );
+        let mut rpc = self.handlers();
+        let response = timeout(
+            self.rpc_timeout,
+            rpc.handle(scoped_request(delivery, self.rpc_timeout, Some(&token))),
+        )
+        .await
+        .context("plugin delivery timed out")?;
+        let response = scoped_rpc_result(response)?;
+        serde_json::from_slice(&response.result_json)
+            .map_err(|_| anyhow!("plugin delivery reply must be JSON"))
     }
 
     pub async fn healthy(&self) -> bool {
@@ -220,10 +443,14 @@ impl Client {
 struct PluginProcess {
     child: Child,
     dir: TempDir,
+    host: Option<HostTask>,
 }
 
 impl PluginProcess {
-    fn launch(executable: &Path) -> Result<Self> {
+    fn launch(
+        executable: &Path,
+        bind_host: impl FnOnce(&Path) -> Result<Option<HostTask>>,
+    ) -> Result<Self> {
         let executable = executable
             .canonicalize()
             .context("resolve plugin executable")?;
@@ -233,8 +460,13 @@ impl PluginProcess {
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in("/tmp")
             .context("create private plugin socket directory")?;
-        let child = Command::new(executable)
-            .env_clear()
+        let host = bind_host(dir.path())?;
+        let mut command = Command::new(executable);
+        command.env_clear();
+        if host.is_some() {
+            command.env(HOST_SOCKET_ENV, dir.path().join(HOST_SOCKET_NAME));
+        }
+        let child = command
             .env(SOCKET_ENV, dir.path().join(SOCKET_NAME))
             .current_dir(dir.path())
             .stdin(Stdio::null())
@@ -242,7 +474,7 @@ impl PluginProcess {
             .stderr(Stdio::null())
             .spawn()
             .context("spawn plugin process")?;
-        Ok(Self { child, dir })
+        Ok(Self { child, dir, host })
     }
 
     async fn connect(&mut self) -> Result<Channel> {
@@ -263,10 +495,22 @@ impl PluginProcess {
 
 impl Drop for PluginProcess {
     fn drop(&mut self) {
+        drop(self.host.take());
         // Reap here even if startup was cancelled or the Tokio runtime is shutting down.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+fn validate_delivery(delivery: &Delivery) -> Result<(), Status> {
+    if delivery.kind == Kind::Event as i32
+        && (delivery.version == 0 || delivery.topic.trim().is_empty())
+    {
+        return Err(Status::invalid_argument(
+            "event delivery requires a topic and a positive version",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_identity(identity: &HandshakeResponse, package: &str, version: &str) -> Result<()> {
@@ -314,6 +558,26 @@ fn rpc_result<T>(result: Result<Response<T>, Status>) -> Result<T> {
     result
         .map(Response::into_inner)
         .map_err(|status| anyhow!("plugin RPC failed ({:?})", status.code()))
+}
+
+fn scoped_rpc_result<T>(result: Result<Response<T>, Status>) -> Result<T> {
+    result
+        .map(Response::into_inner)
+        .map_err(|status| scoped_rpc_error(status.code()))
+}
+
+fn scoped_rpc_error(code: Code) -> anyhow::Error {
+    anyhow::Error::new(Status::new(code, "")).context(format!("plugin RPC failed ({code:?})"))
+}
+
+fn decode_rows(json: &[u8]) -> Result<Vec<Value>> {
+    let rows: Vec<Value> = serde_json::from_slice(json)
+        .map_err(|_| anyhow!("plugin query reply must be a JSON array"))?;
+    ensure!(
+        rows.iter().all(Value::is_object),
+        "plugin query rows must be JSON objects"
+    );
+    Ok(rows)
 }
 
 fn encode_json(value: &Value) -> Result<Vec<u8>> {

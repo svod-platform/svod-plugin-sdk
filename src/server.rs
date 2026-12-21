@@ -3,18 +3,23 @@ use std::{env, sync::OnceLock};
 use anyhow::{Context, Result};
 use svod_plugin_protocol::{
     MAX_MESSAGE_BYTES, PROTOCOL_VERSION, SOCKET_ENV,
-    v1::{
-        ConfigureResponse, HandshakeResponse,
+    v2::{
+        ConfigureResponse, Delivery, DeliveryResult, DescribeHandlersRequest, HandlerList,
+        HandshakeResponse,
+        handlers_server::{Handlers, HandlersServer},
         object_store_server::{ObjectStore, ObjectStoreServer},
         plugin_server::{Plugin, PluginServer},
+        query_batch_server::{QueryBatch, QueryBatchServer},
     },
 };
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{
-    Response, Status,
+    Request, Response, Status,
     transport::{Server, server::Router},
 };
+
+use crate::{host::request_token, validate_delivery};
 
 pub fn handshake(package: &str, version: &str, hot_reload: bool) -> Response<HandshakeResponse> {
     Response::new(HandshakeResponse {
@@ -33,10 +38,40 @@ pub fn plugin(service: impl Plugin) -> Router {
     )
 }
 
+pub fn query_batch<T: QueryBatch>(service: T) -> QueryBatchServer<T> {
+    QueryBatchServer::new(service)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
 pub fn object_store<T: ObjectStore>(service: T) -> ObjectStoreServer<T> {
     ObjectStoreServer::new(service)
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
+pub fn handlers<T: Handlers>(service: T) -> HandlersServer<impl Handlers> {
+    HandlersServer::new(ScopedHandlers(service))
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES)
+}
+
+struct ScopedHandlers<T>(T);
+
+#[tonic::async_trait]
+impl<T: Handlers> Handlers for ScopedHandlers<T> {
+    async fn describe(
+        &self,
+        request: Request<DescribeHandlersRequest>,
+    ) -> Result<Response<HandlerList>, Status> {
+        self.0.describe(request).await
+    }
+
+    async fn handle(&self, request: Request<Delivery>) -> Result<Response<DeliveryResult>, Status> {
+        request_token(&request)?;
+        validate_delivery(request.get_ref())?;
+        self.0.handle(request).await
+    }
 }
 
 pub async fn serve(router: Router) -> Result<()> {
