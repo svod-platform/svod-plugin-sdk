@@ -4,13 +4,15 @@ use anyhow::{Context, Result};
 use prost::Message;
 use serde_json::Value;
 use svod_plugin_protocol::{
-    MAX_MESSAGE_BYTES,
-    v2::{
-        InvokeRequest, QueryRequest, QueryResponse, Receipt, StoreRequest, StoreResponse,
-        SubmitRequest,
+    JsonWrite, MAX_MESSAGE_BYTES,
+    v3::{
+        DeliveryResult, InvokeRequest, OperationRequest, QueryRequest, QueryResponse, Receipt,
+        StoreRequest, StoreResponse, SubmitRequest, WorkflowRequest,
         host_client::HostClient as RpcClient,
         host_server::{Host, HostServer},
+        operation_request,
         store_request::Action,
+        workflow_request,
     },
 };
 use tokio::{net::UnixListener, sync::watch, task::AbortHandle};
@@ -21,11 +23,11 @@ use tonic::{
     transport::{Channel, Endpoint, Server},
 };
 
-use crate::{RPC_TIMEOUT, decode_rows, encode_json, request};
+use crate::{RPC_TIMEOUT, decode_rows, encode_json, request, rpc_trace, trace};
 
-pub(crate) const HOST_SOCKET_ENV: &str = "ASOC_HOST_SOCKET";
+pub(crate) const HOST_SOCKET_ENV: &str = "SVOD_HOST_SOCKET";
 pub(crate) const HOST_SOCKET_NAME: &str = "host.sock";
-const CALL_HEADER: &str = "x-asoc-call";
+const CALL_HEADER: &str = "x-svod-call";
 pub(crate) type CallToken = MetadataValue<Ascii>;
 
 pub(crate) fn call_token(token: &str) -> Result<CallToken, Status> {
@@ -109,26 +111,58 @@ impl<T> ScopedHost<T> {
 
 #[tonic::async_trait]
 impl<T: Host> Host for ScopedHost<T> {
+    async fn operation(
+        &self,
+        request: Request<OperationRequest>,
+    ) -> Result<Response<DeliveryResult>, Status> {
+        rpc_trace::receive("grpc.server.callback.operation", request, |request| {
+            self.dispatch(self.host.operation(request))
+        })
+        .await
+    }
+
     async fn invoke(
         &self,
         request: Request<InvokeRequest>,
     ) -> Result<Response<QueryResponse>, Status> {
-        self.dispatch(self.host.invoke(request)).await
+        rpc_trace::receive("grpc.server.callback.invoke", request, |request| {
+            self.dispatch(self.host.invoke(request))
+        })
+        .await
+    }
+
+    async fn workflow(
+        &self,
+        request: Request<WorkflowRequest>,
+    ) -> Result<Response<DeliveryResult>, Status> {
+        rpc_trace::receive("grpc.server.callback.workflow", request, |request| {
+            self.dispatch(self.host.workflow(request))
+        })
+        .await
     }
 
     async fn store(
         &self,
         request: Request<StoreRequest>,
     ) -> Result<Response<StoreResponse>, Status> {
-        self.dispatch(self.host.store(request)).await
+        rpc_trace::receive("grpc.server.callback.store", request, |request| {
+            self.dispatch(self.host.store(request))
+        })
+        .await
     }
 
     async fn enqueue(&self, request: Request<SubmitRequest>) -> Result<Response<Receipt>, Status> {
-        self.dispatch(self.host.enqueue(request)).await
+        rpc_trace::receive("grpc.server.callback.enqueue", request, |request| {
+            self.dispatch(self.host.enqueue(request))
+        })
+        .await
     }
 
     async fn publish(&self, request: Request<SubmitRequest>) -> Result<Response<Receipt>, Status> {
-        self.dispatch(self.host.publish(request)).await
+        rpc_trace::receive("grpc.server.callback.publish", request, |request| {
+            self.dispatch(self.host.publish(request))
+        })
+        .await
     }
 }
 
@@ -136,6 +170,8 @@ impl<T: Host> Host for ScopedHost<T> {
 pub struct HostClient {
     rpc: RpcClient<Channel>,
     token: CallToken,
+    parent: Option<trace::TraceContext>,
+    request_id: Option<uuid::Uuid>,
 }
 
 impl HostClient {
@@ -144,11 +180,17 @@ impl HostClient {
         request: &Request<T>,
     ) -> impl Future<Output = Result<Self, Status>> + Send + use<T> {
         let token = token_from_request(request);
+        let parent = trace::current().or_else(|| rpc_trace::incoming_context(request.metadata()));
+        let request_id =
+            trace::request_id().or_else(|| rpc_trace::incoming_request_id(request.metadata()));
         async move {
             let token = token?;
             let path = env::var_os(HOST_SOCKET_ENV)
                 .ok_or_else(|| Status::unavailable("host socket is not configured"))?;
-            Self::connect(Path::new(&path), token).await
+            let mut client = Self::connect(Path::new(&path), token).await?;
+            client.parent = parent;
+            client.request_id = request_id;
+            Ok(client)
         }
     }
 
@@ -163,7 +205,12 @@ impl HostClient {
         let rpc = RpcClient::new(channel)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        Ok(Self { rpc, token })
+        Ok(Self {
+            rpc,
+            token,
+            parent: trace::current(),
+            request_id: trace::request_id(),
+        })
     }
 
     pub async fn invoke(
@@ -188,9 +235,57 @@ impl HostClient {
                 args_json: json_bytes(args)?,
             }),
         })?;
-        let response = self.rpc.clone().invoke(request).await?.into_inner();
+        let response = self
+            .send(
+                "grpc.client.callback.invoke",
+                request,
+                |mut rpc, request| async move { rpc.invoke(request).await },
+            )
+            .await?;
         decode_rows(&response.rows_json)
             .map_err(|_| Status::data_loss("invalid host query response"))
+    }
+
+    pub async fn operation(
+        &self,
+        action: operation_request::Action,
+        input: &Value,
+    ) -> Result<Value, Status> {
+        if action == operation_request::Action::Unspecified || !input.is_object() {
+            return Err(Status::invalid_argument(
+                "operation requires an action and an object",
+            ));
+        }
+        let request = self.request(OperationRequest {
+            action: action.into(),
+            input_json: json_bytes(input)?,
+        })?;
+        let result = self
+            .send(
+                "grpc.client.callback.operation",
+                request,
+                |mut rpc, request| async move { rpc.operation(request).await },
+            )
+            .await?;
+        json_value(&result.result_json)
+    }
+
+    pub async fn workflow(&self, action: &str, input: &Value) -> Result<Value, Status> {
+        let action = workflow_request::Action::from_str_name(&action.to_ascii_uppercase())
+            .filter(|action| *action != workflow_request::Action::Unspecified)
+            .ok_or_else(|| Status::invalid_argument("unknown workflow operation"))?;
+        let request = self.request(WorkflowRequest {
+            action: action.into(),
+            input_json: json_bytes(input)?,
+        })?;
+        let result = self
+            .send(
+                "grpc.client.callback.workflow",
+                request,
+                |mut rpc, request| async move { rpc.workflow(request).await },
+            )
+            .await?;
+        json_value(&result.result_json)
     }
 
     pub async fn get(&self, collection: &str, key: &str) -> Result<Option<Value>, Status> {
@@ -257,9 +352,81 @@ impl HostClient {
         Ok((records, next))
     }
 
+    pub async fn read_json(
+        &self,
+        collection: &str,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Option<Value>, Status> {
+        if key.is_empty() {
+            return Err(Status::invalid_argument("invalid storage key"));
+        }
+        let response = self
+            .store(StoreRequest {
+                action: Action::ReadJson as i32,
+                collection: collection.into(),
+                bucket: bucket.into(),
+                key: key.into(),
+                ..Default::default()
+            })
+            .await?;
+        response
+            .records
+            .into_iter()
+            .next()
+            .map(|record| json_value(&record.value_json))
+            .transpose()
+    }
+
+    pub async fn scan_json(
+        &self,
+        collection: &str,
+        bucket: &str,
+        filter: &Value,
+        after: &str,
+        limit: u32,
+    ) -> Result<(Vec<(String, Value)>, Option<String>), Status> {
+        let response = self
+            .store(StoreRequest {
+                action: Action::ReadJson as i32,
+                collection: collection.into(),
+                bucket: bucket.into(),
+                value_json: json_bytes(filter)?,
+                after: after.into(),
+                limit,
+                ..Default::default()
+            })
+            .await?;
+        let records = response
+            .records
+            .into_iter()
+            .map(|record| Ok((record.key, json_value(&record.value_json)?)))
+            .collect::<Result<_, Status>>()?;
+        let next = (!response.next_after.is_empty()).then_some(response.next_after);
+        Ok((records, next))
+    }
+
+    pub async fn write_json(&self, actions: &[JsonWrite]) -> Result<(), Status> {
+        self.store(StoreRequest {
+            action: Action::WriteJson as i32,
+            value_json: encode_json(actions)
+                .map_err(|_| Status::resource_exhausted("storage write exceeds message limit"))?,
+            ..Default::default()
+        })
+        .await?;
+        Ok(())
+    }
+
     pub async fn enqueue(&self, name: &str, payload: &Value) -> Result<String, Status> {
         let request = self.submission(name, 0, "", payload)?;
-        Ok(self.rpc.clone().enqueue(request).await?.into_inner().id)
+        Ok(self
+            .send(
+                "grpc.client.callback.enqueue",
+                request,
+                |mut rpc, request| async move { rpc.enqueue(request).await },
+            )
+            .await?
+            .id)
     }
 
     /// Publishes an event declared in `events.publishes`; the host validates its payload.
@@ -290,16 +457,43 @@ impl HostClient {
             return Err(Status::invalid_argument("invalid event idempotency key"));
         }
         let request = self.submission(name, version, idempotency_key, payload)?;
-        Ok(self.rpc.clone().publish(request).await?.into_inner().id)
+        Ok(self
+            .send(
+                "grpc.client.callback.publish",
+                request,
+                |mut rpc, request| async move { rpc.publish(request).await },
+            )
+            .await?
+            .id)
     }
 
     async fn store(&self, message: StoreRequest) -> Result<StoreResponse, Status> {
-        Ok(self
-            .rpc
-            .clone()
-            .store(self.request(message)?)
-            .await?
-            .into_inner())
+        self.send(
+            "grpc.client.callback.store",
+            self.request(message)?,
+            |mut rpc, request| async move { rpc.store(request).await },
+        )
+        .await
+    }
+
+    async fn send<T, R, F: Future<Output = Result<Response<R>, Status>>>(
+        &self,
+        operation: &'static str,
+        mut request: Request<T>,
+        send: impl FnOnce(RpcClient<Channel>, Request<T>) -> F,
+    ) -> Result<R, Status> {
+        let context = trace::TraceContext::start(self.parent);
+        let call = context.run(
+            operation,
+            async {
+                rpc_trace::inject(request.metadata_mut());
+                send(self.rpc.clone(), request)
+                    .await
+                    .map(Response::into_inner)
+            },
+            rpc_trace::status_outcome,
+        );
+        trace::with_request_id(self.request_id, call).await
     }
 
     fn submission(

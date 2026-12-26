@@ -3,9 +3,10 @@ use std::{env, sync::OnceLock};
 use anyhow::{Context, Result};
 use svod_plugin_protocol::{
     MAX_MESSAGE_BYTES, PROTOCOL_VERSION, SOCKET_ENV,
-    v2::{
-        ConfigureResponse, Delivery, DeliveryResult, DescribeHandlersRequest, HandlerList,
-        HandshakeResponse,
+    v3::{
+        BatchQueryRequest, ConfigureRequest, ConfigureResponse, Delivery, DeliveryResult,
+        DescribeHandlersRequest, HandlerList, HandshakeRequest, HandshakeResponse, HealthRequest,
+        HealthResponse, QueryRequest, QueryResponse, SettingsSchemaRequest, SettingsSchemaResponse,
         handlers_server::{Handlers, HandlersServer},
         object_store_server::{ObjectStore, ObjectStoreServer},
         plugin_server::{Plugin, PluginServer},
@@ -19,7 +20,7 @@ use tonic::{
     transport::{Server, server::Router},
 };
 
-use crate::{host::request_token, validate_delivery};
+use crate::{host::request_token, rpc_trace, valid_embedded_ui, validate_delivery};
 
 pub fn handshake(package: &str, version: &str, hot_reload: bool) -> Response<HandshakeResponse> {
     Response::new(HandshakeResponse {
@@ -27,19 +28,37 @@ pub fn handshake(package: &str, version: &str, hot_reload: bool) -> Response<Han
         package: package.into(),
         version: version.into(),
         hot_reload,
+        embedded_ui: None,
     })
+}
+
+/// Advertise a self-contained HTML document compiled into the plugin.
+pub fn handshake_with_ui(
+    package: &str,
+    version: &str,
+    hot_reload: bool,
+    html: &'static str,
+) -> Result<Response<HandshakeResponse>, Status> {
+    if !valid_embedded_ui(html) {
+        return Err(Status::invalid_argument(
+            "embedded plugin UI must be nonempty and at most 512 KiB",
+        ));
+    }
+    let mut response = handshake(package, version, hot_reload);
+    response.get_mut().embedded_ui = Some(html.into());
+    Ok(response)
 }
 
 pub fn plugin(service: impl Plugin) -> Router {
     Server::builder().add_service(
-        PluginServer::new(service)
+        PluginServer::new(ScopedPlugin(service))
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES),
     )
 }
 
-pub fn query_batch<T: QueryBatch>(service: T) -> QueryBatchServer<T> {
-    QueryBatchServer::new(service)
+pub fn query_batch<T: QueryBatch>(service: T) -> QueryBatchServer<impl QueryBatch> {
+    QueryBatchServer::new(ScopedQueryBatch(service))
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES)
 }
@@ -56,6 +75,73 @@ pub fn handlers<T: Handlers>(service: T) -> HandlersServer<impl Handlers> {
         .max_encoding_message_size(MAX_MESSAGE_BYTES)
 }
 
+struct ScopedPlugin<T>(T);
+
+#[tonic::async_trait]
+impl<T: Plugin> Plugin for ScopedPlugin<T> {
+    async fn handshake(
+        &self,
+        request: Request<HandshakeRequest>,
+    ) -> Result<Response<HandshakeResponse>, Status> {
+        self.0.handshake(request).await
+    }
+
+    async fn configure(
+        &self,
+        request: Request<ConfigureRequest>,
+    ) -> Result<Response<ConfigureResponse>, Status> {
+        self.0.configure(request).await
+    }
+
+    async fn reconfigure(
+        &self,
+        request: Request<ConfigureRequest>,
+    ) -> Result<Response<ConfigureResponse>, Status> {
+        self.0.reconfigure(request).await
+    }
+
+    async fn settings_schema(
+        &self,
+        request: Request<SettingsSchemaRequest>,
+    ) -> Result<Response<SettingsSchemaResponse>, Status> {
+        self.0.settings_schema(request).await
+    }
+
+    async fn health(
+        &self,
+        request: Request<HealthRequest>,
+    ) -> Result<Response<HealthResponse>, Status> {
+        self.0.health(request).await
+    }
+
+    async fn query(
+        &self,
+        request: Request<QueryRequest>,
+    ) -> Result<Response<QueryResponse>, Status> {
+        rpc_trace::receive("grpc.server.query", request, |request| {
+            self.0.query(request)
+        })
+        .await
+    }
+}
+
+struct ScopedQueryBatch<T>(T);
+
+#[tonic::async_trait]
+impl<T: QueryBatch> QueryBatch for ScopedQueryBatch<T> {
+    type QueryManyStream = T::QueryManyStream;
+
+    async fn query_many(
+        &self,
+        request: Request<BatchQueryRequest>,
+    ) -> Result<Response<Self::QueryManyStream>, Status> {
+        rpc_trace::receive("grpc.server.query_many", request, |request| {
+            self.0.query_many(request)
+        })
+        .await
+    }
+}
+
 struct ScopedHandlers<T>(T);
 
 #[tonic::async_trait]
@@ -68,14 +154,17 @@ impl<T: Handlers> Handlers for ScopedHandlers<T> {
     }
 
     async fn handle(&self, request: Request<Delivery>) -> Result<Response<DeliveryResult>, Status> {
-        request_token(&request)?;
-        validate_delivery(request.get_ref())?;
-        self.0.handle(request).await
+        rpc_trace::receive("grpc.server.handle", request, |request| async {
+            request_token(&request)?;
+            validate_delivery(request.get_ref())?;
+            self.0.handle(request).await
+        })
+        .await
     }
 }
 
 pub async fn serve(router: Router) -> Result<()> {
-    let socket = env::var_os(SOCKET_ENV).context("ASOC_PLUGIN_SOCKET is required")?;
+    let socket = env::var_os(SOCKET_ENV).context("SVOD_PLUGIN_SOCKET is required")?;
     let listener = UnixListener::bind(socket).context("bind plugin socket")?;
     router
         .serve_with_incoming(UnixListenerStream::new(listener))

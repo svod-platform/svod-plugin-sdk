@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde_json::json;
-use svod_plugin_protocol::v2::StoreRecord;
+use svod_plugin_protocol::v3::StoreRecord;
 use tokio::{sync::Notify, time::timeout};
 use tonic::Code;
 
@@ -47,13 +47,52 @@ struct HostPeer(Arc<Peer>);
 
 #[tonic::async_trait]
 impl Host for HostPeer {
+    async fn operation(
+        &self,
+        request: Request<OperationRequest>,
+    ) -> Result<Response<DeliveryResult>, Status> {
+        self.0.authorize(&request)?;
+        let operation = request.into_inner();
+        if operation.action() != operation_request::Action::Describe
+            || json_value(&operation.input_json)?["connection"] != "processor"
+        {
+            return Err(Status::permission_denied("not imported"));
+        }
+        Ok(Response::new(DeliveryResult {
+            result_json: json_bytes(&json!({"version":2,"requires_confirmation":true}))?,
+        }))
+    }
+
+    async fn workflow(
+        &self,
+        request: Request<WorkflowRequest>,
+    ) -> Result<Response<DeliveryResult>, Status> {
+        self.0.authorize(&request)?;
+        if request.get_ref().action() != workflow_request::Action::Scope {
+            return Err(Status::permission_denied("read-only workflow context"));
+        }
+        Ok(Response::new(DeliveryResult {
+            result_json: json_bytes(&json!({"owner":"operator"}))?,
+        }))
+    }
+
     async fn invoke(
         &self,
         request: Request<InvokeRequest>,
     ) -> Result<Response<QueryResponse>, Status> {
         self.0.authorize(&request)?;
-        let InvokeRequest { connection, query } = request.into_inner();
+        let (metadata, _, message) = request.into_parts();
+        let InvokeRequest { connection, query } = message;
         let query = query.ok_or_else(|| Status::invalid_argument("missing query"))?;
+        if query.name == "trace_context" {
+            return Ok(Response::new(QueryResponse {
+                rows_json: json_bytes(&json!([{
+                    "wire": rpc_trace::incoming_context(&metadata).map(|context| context.to_string()),
+                    "service": trace::current().map(|context| context.to_string()),
+                    "request_id": trace::request_id().map(|id| id.simple().to_string())
+                }]))?,
+            }));
+        }
         if query.name == "pending" {
             struct NotifyOnDrop<'a>(&'a Notify);
             impl Drop for NotifyOnDrop<'_> {
@@ -141,6 +180,41 @@ impl Host for HostPeer {
 }
 
 #[tokio::test]
+async fn callbacks_continue_the_captured_trace_outside_the_plugin_task_scope() -> Result<()> {
+    const ID: &str = "550e8400e29b41d4a716446655440000";
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let _task = HostTask::bind(dir.path(), HostPeer(Arc::new(Peer::default())))?;
+    let origin = trace::TraceContext::start(None);
+    let path = dir.path().join(HOST_SOCKET_NAME);
+    let client = crate::with_trace_id(
+        Some(ID.into()),
+        origin.run(
+            "test.plugin",
+            HostClient::connect(&path, call_token(TOKEN)?),
+            trace::result_outcome,
+        ),
+    )
+    .await?;
+    assert!(trace::current().is_none());
+    let rows = client
+        .invoke("foreign", "trace_context", "detail", 2, &json!({}))
+        .await?;
+    let origin = origin.to_string();
+    let wire = rows[0]["wire"]
+        .as_str()
+        .context("missing callback metadata")?;
+    let service = rows[0]["service"]
+        .as_str()
+        .context("missing callback server context")?;
+    assert_eq!(wire.split('-').nth(1), origin.split('-').nth(1));
+    assert_eq!(service.split('-').nth(1), wire.split('-').nth(1));
+    assert_ne!(wire.split('-').nth(2), origin.split('-').nth(2));
+    assert_ne!(service.split('-').nth(2), wire.split('-').nth(2));
+    assert_eq!(rows[0]["request_id"], ID);
+    Ok(())
+}
+
+#[tokio::test]
 async fn callbacks_use_the_inbound_token_and_reject_it_after_expiry() -> Result<()> {
     let peer = Arc::new(Peer::default());
     let dir = tempfile::tempdir_in("/tmp")?;
@@ -161,6 +235,23 @@ async fn callbacks_use_the_inbound_token_and_reject_it_after_expiry() -> Result<
         [
             json!({"connection": "foreign", "name": "items", "variant": "detail", "version": 2, "args": {"key": 1}})
         ]
+    );
+    let describe = operation_request::Action::Describe;
+    let input = json!({"connection":"processor","name":"send","version":2});
+    assert_eq!(
+        client.operation(describe, &input).await?["requires_confirmation"],
+        true
+    );
+    assert!(
+        matches!(client.operation(describe, &json!({"connection":"other"})).await,
+        Err(s) if s.code()==Code::PermissionDenied)
+    );
+    assert_eq!(
+        client.workflow("scope", &json!({})).await?["owner"],
+        "operator"
+    );
+    assert!(
+        matches!(client.workflow("write", &json!({})).await, Err(s) if s.code()==Code::PermissionDenied)
     );
     assert_eq!(client.get("records", "present").await?, Some(Value::Null));
     assert_eq!(client.get("records", "missing").await?, None);
@@ -185,6 +276,12 @@ async fn callbacks_use_the_inbound_token_and_reject_it_after_expiry() -> Result<
 
     // Keep the established channel; reauthorization happens on every callback.
     peer.expired.store(true, Ordering::Relaxed);
+    assert!(
+        matches!(client.operation(describe, &input).await, Err(s) if s.code()==Code::Unauthenticated)
+    );
+    assert!(
+        matches!(client.workflow("scope", &json!({})).await, Err(s) if s.code()==Code::Unauthenticated)
+    );
     assert!(
         matches!(client.get("records", "present").await, Err(status) if status.code() == Code::Unauthenticated)
     );
@@ -215,7 +312,7 @@ async fn process_drop_removes_the_private_socket_and_cancels_in_flight_host_work
     let peer = Arc::new(Peer::default());
     let dir = tempfile::tempdir_in("/tmp")?;
     let executable = dir.path().join("check-socket-env");
-    fs::write(&executable, b"#!/bin/sh\n[ -S \"$ASOC_HOST_SOCKET\" ]\n")?;
+    fs::write(&executable, b"#!/bin/sh\n[ -S \"$SVOD_HOST_SOCKET\" ]\n")?;
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
     let mut process = PluginProcess::launch(&executable, |dir| {
         HostTask::bind(dir, HostPeer(Arc::clone(&peer))).map(Some)
@@ -241,7 +338,7 @@ async fn process_drop_removes_the_private_socket_and_cancels_in_flight_host_work
 
     fs::write(
         &executable,
-        b"#!/bin/sh\n[ \"${ASOC_HOST_SOCKET+x}\" != x ]\n",
+        b"#!/bin/sh\n[ \"${SVOD_HOST_SOCKET+x}\" != x ]\n",
     )?;
     let mut query_only = PluginProcess::launch(&executable, |_| Ok(None))?;
     assert!(query_only.child.wait()?.success());

@@ -1,20 +1,18 @@
 use std::{
     fmt,
-    fs::Permissions,
     io::{self, Write},
-    os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Child, Command, Stdio},
+    process::Child,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use prost::Message;
 use serde_json::Value;
 use svod_plugin_protocol::{
-    MAX_MESSAGE_BYTES, MAX_QUERY_BATCH_SIZE, PROTOCOL_VERSION, SOCKET_ENV,
-    v2::{
+    MAX_EMBEDDED_UI_BYTES, MAX_MESSAGE_BYTES, MAX_QUERY_BATCH_SIZE, PROTOCOL_VERSION,
+    v3::{
         BatchQueryRequest, ConfigureRequest, Delivery, DescribeHandlersRequest, HandlerList,
         HandshakeRequest, HandshakeResponse, HealthRequest, QueryRequest, SettingsSchemaRequest,
         batch_query_result::Outcome, delivery::Kind, handlers_client::HandlersClient,
@@ -23,22 +21,72 @@ use svod_plugin_protocol::{
     },
 };
 use tempfile::TempDir;
-use tokio::time::{Instant, sleep, timeout, timeout_at};
-use tonic::{
-    Code, Request, Response, Status,
-    transport::{Channel, Endpoint},
-};
+use tokio::time::{Instant, timeout, timeout_at};
+use tonic::{Code, Request, Response, Status, transport::Channel};
 
 mod host;
+mod process;
+mod rpc_trace;
 pub mod server;
 
 pub use host::HostClient;
-use host::{CallToken, HOST_SOCKET_ENV, HOST_SOCKET_NAME, HostTask, call_token, scoped_request};
+use host::{CallToken, HostTask, call_token, scoped_request};
+use process::Process;
+pub use process::ProcessHealth;
+pub use svod_tracing as trace;
+
+#[cfg(test)]
+use std::process::Command;
 
 const SOCKET_NAME: &str = "rpc.sock";
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
+
+tokio::task_local! { static INVOCATION_TIMEOUT: Duration; }
+
+/// Scope the deadline to one invocation, including all of its bounded batch RPCs.
+pub async fn with_rpc_timeout<T>(limit: Duration, call: impl Future<Output = T>) -> T {
+    INVOCATION_TIMEOUT.scope(limit, call).await
+}
+
+/// Correlate plugin requests with an originating `x-request-id`.
+pub async fn with_trace_id<T>(id: Option<String>, call: impl Future<Output = T>) -> T {
+    trace::with_request_id(
+        trace::parse_request_id(id.as_deref().map(str::as_bytes).into_iter()),
+        call,
+    )
+    .await
+}
+
+fn traced_request<T>(message: T, deadline: Duration, token: Option<&CallToken>) -> Request<T> {
+    let mut request = scoped_request(message, deadline, token);
+    rpc_trace::inject(request.metadata_mut());
+    request
+}
+
+/// Only a server-side throttle carries this metadata. A gRPC size limit does not.
+pub fn rate_limited(retry_secs: u32) -> Status {
+    let mut status = Status::resource_exhausted("upstream rate limited");
+    status
+        .metadata_mut()
+        .insert("retry-after", retry_secs.max(1).into());
+    status
+}
+
+pub fn retry_after(status: &Status) -> Option<u32> {
+    if status.code() != Code::ResourceExhausted {
+        return None;
+    }
+    status
+        .metadata()
+        .get("retry-after")?
+        .to_str()
+        .ok()?
+        .parse::<u32>()
+        .ok()
+        .map(|delay| delay.max(1))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReloadError {
@@ -59,16 +107,27 @@ impl fmt::Display for ReloadError {
 
 impl std::error::Error for ReloadError {}
 
+fn valid_embedded_ui(html: &str) -> bool {
+    html.len() <= MAX_EMBEDDED_UI_BYTES && !html.trim().is_empty()
+}
+
 pub struct Client {
     rpc: PluginClient<Channel>,
     channel: Channel,
     hot_reload: bool,
+    embedded_ui: Option<String>,
     sequence: AtomicU64,
     rpc_timeout: Duration,
-    _process: PluginProcess,
+    process: Process,
 }
 
 impl Client {
+    fn deadline(&self) -> Duration {
+        INVOCATION_TIMEOUT
+            .try_with(|limit| *limit)
+            .unwrap_or(self.rpc_timeout)
+    }
+
     pub async fn launch(
         executable: &Path,
         package: &str,
@@ -77,8 +136,8 @@ impl Client {
         config: &Value,
     ) -> Result<Self> {
         let configure = configuration_request(connection, config, 0)?;
-        let process = PluginProcess::launch(executable, |_| Ok(None))?;
-        Self::start(process, package, version, configure, STARTUP_TIMEOUT).await
+        let process = Process::launch(executable, |_| Ok(None))?;
+        Self::connect(process, package, version, configure, STARTUP_TIMEOUT).await
     }
 
     pub async fn launch_with_host(
@@ -90,12 +149,30 @@ impl Client {
         host: impl Host,
     ) -> Result<Self> {
         let configure = configuration_request(connection, config, 0)?;
-        let process = PluginProcess::launch(executable, |dir| HostTask::bind(dir, host).map(Some))?;
-        Self::start(process, package, version, configure, STARTUP_TIMEOUT).await
+        let process = Process::launch(executable, |dir| HostTask::bind(dir, host).map(Some))?;
+        Self::connect(process, package, version, configure, STARTUP_TIMEOUT).await
     }
 
+    #[cfg(test)]
     async fn start(
-        mut process: PluginProcess,
+        process: PluginProcess,
+        package: &str,
+        version: &str,
+        configure: ConfigureRequest,
+        startup_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect(
+            Process::test(process),
+            package,
+            version,
+            configure,
+            startup_timeout,
+        )
+        .await
+    }
+
+    async fn connect(
+        process: Process,
         package: &str,
         version: &str,
         configure: ConfigureRequest,
@@ -115,24 +192,33 @@ impl Client {
             )
             .context("plugin handshake failed")?;
             validate_identity(&identity, package, version)?;
+            ensure!(
+                identity
+                    .embedded_ui
+                    .as_deref()
+                    .is_none_or(valid_embedded_ui),
+                "embedded plugin UI must be nonempty and at most 512 KiB"
+            );
             rpc_result(rpc.configure(request(configure, remaining())).await)
                 .context("plugin configuration failed")?;
             let health = rpc_result(rpc.health(request(HealthRequest {}, remaining())).await)
                 .context("plugin readiness check failed")?;
             ensure!(health.ready, "plugin is not ready after configuration");
-            Ok::<_, anyhow::Error>((rpc, channel, identity.hot_reload))
+            Ok::<_, anyhow::Error>((rpc, channel, identity.hot_reload, identity.embedded_ui))
         })
         .await;
         // Tonic can report its own deadline before timeout_at polls the timer.
         ensure!(Instant::now() < deadline, "plugin startup timed out");
-        let (rpc, channel, hot_reload) = started.context("plugin startup timed out")??;
+        let (rpc, channel, hot_reload, embedded_ui) =
+            started.context("plugin startup timed out")??;
         Ok(Self {
             rpc,
             channel,
             hot_reload,
+            embedded_ui,
             sequence: AtomicU64::new(0),
             rpc_timeout: RPC_TIMEOUT,
-            _process: process,
+            process,
         })
     }
 
@@ -144,6 +230,10 @@ impl Client {
 
     pub fn hot_reload(&self) -> bool {
         self.hot_reload
+    }
+
+    pub fn embedded_ui(&self) -> Option<&str> {
+        self.embedded_ui.as_deref()
     }
 
     pub async fn reconfigure(&self, connection: &str, config: &Value) -> Result<(), ReloadError> {
@@ -236,19 +326,22 @@ impl Client {
             query.encoded_len() <= MAX_MESSAGE_BYTES,
             "plugin query exceeds message limit"
         );
-        let mut rpc = self.rpc.clone();
-        let response = timeout(
-            self.rpc_timeout,
-            rpc.query(scoped_request(query, self.rpc_timeout, token)),
-        )
-        .await
-        .context("plugin query timed out")?;
-        let response = if token.is_some() {
-            scoped_rpc_result(response)?
-        } else {
-            rpc_result(response)?
-        };
-        decode_rows(&response.rows_json)
+        trace::TraceContext::start(trace::current())
+            .run(
+                "grpc.client.query",
+                async {
+                    let mut rpc = self.rpc.clone();
+                    let deadline = self.deadline();
+                    let response =
+                        timeout(deadline, rpc.query(traced_request(query, deadline, token)))
+                            .await
+                            .context("plugin query timed out")?;
+                    let response = scoped_rpc_result(response)?;
+                    decode_rows(&response.rows_json)
+                },
+                trace::result_outcome,
+            )
+            .await
     }
 
     /// Sends bounded batches; returns one result per input in the same order.
@@ -342,19 +435,17 @@ impl Client {
             version: batch.version,
             args_json: std::mem::take(&mut batch.args_json),
         };
-        let reply = timeout(self.rpc_timeout, self.read_query_batch(query, count, token)).await;
+        let reply = timeout(self.deadline(), self.read_query_batch(query, count, token)).await;
         match reply {
             Ok(Ok(items)) => results.extend(items),
             failed => {
-                let code = match failed {
-                    Ok(Err(error)) if token.is_some() => {
-                        error.downcast_ref::<Status>().map(Status::code)
-                    }
+                let status = match &failed {
+                    Ok(Err(error)) => error.downcast_ref::<Status>(),
                     _ => None,
                 };
                 results.extend((0..count).map(|_| {
-                    Err(match code {
-                        Some(code) => scoped_rpc_error(code),
+                    Err(match status {
+                        Some(status) => scoped_rpc_error(status),
                         None => anyhow!("plugin query batch failed"),
                     })
                 }));
@@ -368,17 +459,28 @@ impl Client {
         count: usize,
         token: Option<&CallToken>,
     ) -> Result<Vec<Result<Vec<Value>>>> {
+        trace::TraceContext::start(trace::current())
+            .run(
+                "grpc.client.query_many",
+                self.read_query_batch_rpc(query, count, token),
+                trace::result_outcome,
+            )
+            .await
+    }
+
+    async fn read_query_batch_rpc(
+        &self,
+        query: BatchQueryRequest,
+        count: usize,
+        token: Option<&CallToken>,
+    ) -> Result<Vec<Result<Vec<Value>>>> {
         let mut rpc = QueryBatchClient::new(self.channel.clone())
             .max_encoding_message_size(MAX_MESSAGE_BYTES)
             .max_decoding_message_size(MAX_MESSAGE_BYTES);
         let response = rpc
-            .query_many(scoped_request(query, self.rpc_timeout, token))
+            .query_many(traced_request(query, self.deadline(), token))
             .await;
-        let mut stream = if token.is_some() {
-            scoped_rpc_result(response)?
-        } else {
-            rpc_result(response)?
-        };
+        let mut stream = scoped_rpc_result(response)?;
         let mut results = Vec::with_capacity(count);
         while let Some(item) = stream.message().await? {
             ensure!(
@@ -419,24 +521,57 @@ impl Client {
             delivery.encoded_len() <= MAX_MESSAGE_BYTES,
             "plugin delivery exceeds message limit"
         );
-        let mut rpc = self.handlers();
-        let response = timeout(
-            self.rpc_timeout,
-            rpc.handle(scoped_request(delivery, self.rpc_timeout, Some(&token))),
-        )
-        .await
-        .context("plugin delivery timed out")?;
-        let response = scoped_rpc_result(response)?;
-        serde_json::from_slice(&response.result_json)
-            .map_err(|_| anyhow!("plugin delivery reply must be JSON"))
+        trace::TraceContext::start(trace::current())
+            .run(
+                "grpc.client.handle",
+                async {
+                    let mut rpc = self.handlers();
+                    let deadline = self.deadline();
+                    let response = timeout(
+                        deadline,
+                        rpc.handle(traced_request(delivery, deadline, Some(&token))),
+                    )
+                    .await
+                    .context("plugin delivery timed out")?;
+                    let response = scoped_rpc_result(response)?;
+                    serde_json::from_slice(&response.result_json)
+                        .map_err(|_| anyhow!("plugin delivery reply must be JSON"))
+                },
+                trace::result_outcome,
+            )
+            .await
     }
 
     pub async fn healthy(&self) -> bool {
+        self.process_health().await == ProcessHealth::Ready
+    }
+
+    pub fn process_exited(&self) -> bool {
+        self.process.exited()
+    }
+
+    pub async fn process_health(&self) -> ProcessHealth {
+        if self.process_exited() {
+            return ProcessHealth::Exited;
+        }
         let mut rpc = self.rpc.clone();
-        matches!(
-            timeout(HEALTH_TIMEOUT, rpc.health(request(HealthRequest {}, HEALTH_TIMEOUT))).await,
-            Ok(Ok(response)) if response.get_ref().ready
+        let reply = timeout(
+            HEALTH_TIMEOUT,
+            rpc.health(request(HealthRequest {}, HEALTH_TIMEOUT)),
         )
+        .await;
+        if self.process.exited() {
+            return ProcessHealth::Exited;
+        }
+        match reply {
+            Ok(Ok(response)) if response.get_ref().ready => ProcessHealth::Ready,
+            Ok(Ok(_)) => ProcessHealth::NotReady,
+            _ => ProcessHealth::Unresponsive,
+        }
+    }
+
+    pub async fn stop(&self, grace: Duration) -> bool {
+        self.process.stop(grace).await
     }
 }
 
@@ -446,59 +581,13 @@ struct PluginProcess {
     host: Option<HostTask>,
 }
 
+#[cfg(test)]
 impl PluginProcess {
     fn launch(
         executable: &Path,
         bind_host: impl FnOnce(&Path) -> Result<Option<HostTask>>,
-    ) -> Result<Self> {
-        let executable = executable
-            .canonicalize()
-            .context("resolve plugin executable")?;
-        // Unix socket paths are short, and the inherited TMPDIR may be long.
-        let dir = tempfile::Builder::new()
-            .prefix("asoc-plugin-")
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .context("create private plugin socket directory")?;
-        let host = bind_host(dir.path())?;
-        let mut command = Command::new(executable);
-        command.env_clear();
-        if host.is_some() {
-            command.env(HOST_SOCKET_ENV, dir.path().join(HOST_SOCKET_NAME));
-        }
-        let child = command
-            .env(SOCKET_ENV, dir.path().join(SOCKET_NAME))
-            .current_dir(dir.path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("spawn plugin process")?;
-        Ok(Self { child, dir, host })
-    }
-
-    async fn connect(&mut self) -> Result<Channel> {
-        let socket = self.dir.path().join(SOCKET_NAME);
-        let endpoint = Endpoint::from_shared(format!("unix://{}", socket.display()))?
-            .connect_timeout(Duration::from_millis(250));
-        loop {
-            if let Some(status) = self.child.try_wait().context("check plugin process")? {
-                bail!("plugin exited before opening its socket ({status})");
-            }
-            if let Ok(channel) = endpoint.connect().await {
-                return Ok(channel);
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-impl Drop for PluginProcess {
-    fn drop(&mut self) {
-        drop(self.host.take());
-        // Reap here even if startup was cancelled or the Tokio runtime is shutting down.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    ) -> Result<process::Fixture> {
+        Process::launch(executable, bind_host)?.into_fixture()
     }
 }
 
@@ -563,11 +652,15 @@ fn rpc_result<T>(result: Result<Response<T>, Status>) -> Result<T> {
 fn scoped_rpc_result<T>(result: Result<Response<T>, Status>) -> Result<T> {
     result
         .map(Response::into_inner)
-        .map_err(|status| scoped_rpc_error(status.code()))
+        .map_err(|status| scoped_rpc_error(&status))
 }
 
-fn scoped_rpc_error(code: Code) -> anyhow::Error {
-    anyhow::Error::new(Status::new(code, "")).context(format!("plugin RPC failed ({code:?})"))
+fn scoped_rpc_error(status: &Status) -> anyhow::Error {
+    let code = status.code();
+    let safe = retry_after(status)
+        .map(rate_limited)
+        .unwrap_or_else(|| Status::new(code, ""));
+    anyhow::Error::new(safe).context(format!("plugin RPC failed ({code:?})"))
 }
 
 fn decode_rows(json: &[u8]) -> Result<Vec<Value>> {
@@ -580,7 +673,7 @@ fn decode_rows(json: &[u8]) -> Result<Vec<Value>> {
     Ok(rows)
 }
 
-fn encode_json(value: &Value) -> Result<Vec<u8>> {
+fn encode_json(value: &(impl serde::Serialize + ?Sized)) -> Result<Vec<u8>> {
     #[derive(Default)]
     struct Bounded(Vec<u8>);
     impl Write for Bounded {
@@ -603,3 +696,29 @@ fn encode_json(value: &Value) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn plugin_trace_headers_are_scoped_to_the_originating_request() {
+    let request = || traced_request((), RPC_TIMEOUT, None);
+    let id = "550e8400e29b41d4a716446655440000";
+    let traceparent = trace::TraceContext::start(None);
+    let traced = with_trace_id(
+        Some(id.into()),
+        traceparent.run("test.rpc", async { request() }, |_| "ok"),
+    )
+    .await;
+    assert_eq!(
+        traced
+            .metadata()
+            .get(trace::REQUEST_ID)
+            .and_then(|value| value.to_str().ok()),
+        Some(id)
+    );
+    assert_eq!(
+        rpc_trace::incoming_context(traced.metadata()).map(|context| context.to_string()),
+        Some(traceparent.to_string())
+    );
+    assert!(!request().metadata().contains_key(trace::REQUEST_ID));
+    assert!(!request().metadata().contains_key(trace::TRACEPARENT));
+}
