@@ -6,8 +6,9 @@ use std::{
     },
 };
 
+use anyhow::bail;
 use serde_json::json;
-use svod_plugin_protocol::v2::{
+use svod_plugin_protocol::v3::{
     BatchQueryResult, ConfigureResponse, DeliveryResult, HealthResponse, QueryResponse,
     SettingsSchemaResponse,
     handlers_server::Handlers,
@@ -24,7 +25,7 @@ const PRIVATE_DETAIL: &str = "private configuration detail";
 const TEST_TOKEN: &str = "test-call-token";
 
 fn check_scope<T>(request: &Request<T>, variant: &str) -> Result<(), Status> {
-    let token = request.metadata().get("x-asoc-call");
+    let token = request.metadata().get("x-svod-call");
     match variant {
         "scoped" if token.and_then(|token| token.to_str().ok()) != Some(TEST_TOKEN) => {
             Err(Status::permission_denied(PRIVATE_DETAIL))
@@ -44,6 +45,7 @@ struct Observed {
 
 struct Peer {
     fail_handshake: bool,
+    embedded_ui: Option<String>,
     state: Arc<Observed>,
 }
 
@@ -65,7 +67,9 @@ impl Plugin for Peer {
         if self.fail_handshake {
             return Err(Status::permission_denied(PRIVATE_DETAIL));
         }
-        Ok(server::handshake("demo", "0.1.0", true))
+        let mut response = server::handshake("demo", "0.1.0", true);
+        response.get_mut().embedded_ui.clone_from(&self.embedded_ui);
+        Ok(response)
     }
 
     async fn configure(
@@ -118,6 +122,15 @@ impl Plugin for Peer {
     ) -> Result<Response<QueryResponse>, Status> {
         check_deadline(&request)?;
         check_scope(&request, &request.get_ref().variant)?;
+        if request.get_ref().name == "trace_context" {
+            return Ok(Response::new(QueryResponse {
+                rows_json: serde_json::to_vec(&json!([{
+                    "wire": rpc_trace::incoming_context(request.metadata()).map(|context| context.to_string()),
+                    "service": trace::current().map(|context| context.to_string()),
+                    "request_id": trace::request_id().map(|id| id.simple().to_string())
+                }])).map_err(|_| Status::internal("serialize test trace"))?,
+            }));
+        }
         let query = request.into_inner();
         let rows_json = match query.name.as_str() {
             "echo" => {
@@ -323,6 +336,22 @@ async fn scoped_calls_send_callback_metadata_and_query_only_calls_do_not() -> Re
     Ok(())
 }
 
+#[test]
+fn throttle_remains_distinct_from_message_limits_and_drops_private_detail() -> Result<()> {
+    let mut status = Status::resource_exhausted(PRIVATE_DETAIL);
+    assert_eq!(retry_after(&status), None);
+    status.metadata_mut().insert("retry-after", 17u32.into());
+    status.metadata_mut().insert("secret", "private".parse()?);
+    let error = scoped_rpc_error(&status);
+    let safe = error
+        .downcast_ref::<Status>()
+        .context("missing gRPC error")?;
+    assert_eq!(retry_after(safe), Some(17));
+    assert!(!safe.metadata().contains_key("secret"));
+    assert!(!format!("{error:#}").contains(PRIVATE_DETAIL));
+    Ok(())
+}
+
 #[tokio::test]
 async fn wire_batch_demultiplexes_and_rejects_bad_stream_cardinality() -> Result<()> {
     let (process, _, _shutdown) = peer_with(false, |peer| {
@@ -376,6 +405,36 @@ async fn wire_batch_demultiplexes_and_rejects_bad_stream_cardinality() -> Result
     Ok(())
 }
 
+#[tokio::test]
+async fn plugin_query_continues_the_trace_across_the_unix_socket() -> Result<()> {
+    const ID: &str = "550e8400e29b41d4a716446655440000";
+    let (process, _, _shutdown) = peer_with(false, server::plugin).await?;
+    let client = start(process).await?;
+    let origin = trace::TraceContext::start(None);
+    let rows = with_trace_id(
+        Some(ID.into()),
+        origin.run(
+            "test.origin",
+            client.query("trace_context", "query-only", 1, &json!({})),
+            trace::result_outcome,
+        ),
+    )
+    .await?;
+    let origin = origin.to_string();
+    let wire = rows[0]["wire"]
+        .as_str()
+        .context("missing gRPC trace context")?;
+    let service = rows[0]["service"]
+        .as_str()
+        .context("missing service trace context")?;
+    assert_eq!(wire.split('-').nth(1), origin.split('-').nth(1));
+    assert_eq!(service.split('-').nth(1), wire.split('-').nth(1));
+    assert_ne!(wire.split('-').nth(2), origin.split('-').nth(2));
+    assert_ne!(service.split('-').nth(2), wire.split('-').nth(2));
+    assert_eq!(rows[0]["request_id"], ID);
+    Ok(())
+}
+
 async fn peer(fail_handshake: bool) -> Result<(PluginProcess, Arc<Observed>, oneshot::Sender<()>)> {
     peer_with(fail_handshake, |peer| {
         Server::builder().add_service(
@@ -397,6 +456,7 @@ async fn peer_with(
     let state = Arc::new(Observed::default());
     let router = route(Peer {
         fail_handshake,
+        embedded_ui: None,
         state: Arc::clone(&state),
     });
     let (shutdown, stopped) = oneshot::channel();
@@ -433,14 +493,16 @@ fn rejects_each_incompatible_handshake_field() {
     for (protocol_version, package, version, expected) in [
         (0, "demo", "0.1.0", "protocol version mismatch"),
         (1, "demo", "0.1.0", "protocol version mismatch"),
-        (2, "other", "0.1.0", "package mismatch"),
-        (2, "demo", "0.2.0", "version mismatch"),
+        (2, "demo", "0.1.0", "protocol version mismatch"),
+        (PROTOCOL_VERSION, "other", "0.1.0", "package mismatch"),
+        (PROTOCOL_VERSION, "demo", "0.2.0", "version mismatch"),
     ] {
         let reply = HandshakeResponse {
             protocol_version,
             package: package.into(),
             version: version.into(),
             hot_reload: false,
+            embedded_ui: None,
         };
         let result = validate_identity(&reply, "demo", "0.1.0");
         assert!(
@@ -448,6 +510,39 @@ fn rejects_each_incompatible_handshake_field() {
             "{result:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn startup_keeps_optional_html_at_the_byte_limit() -> Result<()> {
+    let html = format!("<p>{}</p>\n", "é".repeat((MAX_EMBEDDED_UI_BYTES - 8) / 2));
+    for expected in [None, Some(html)] {
+        let (process, state, _shutdown) = peer_with(false, |mut peer| {
+            peer.embedded_ui.clone_from(&expected);
+            server::plugin(peer)
+        })
+        .await?;
+        let client = start(process).await?;
+        assert_eq!(client.embedded_ui(), expected.as_deref());
+        assert!(state.configured.load(Ordering::Relaxed));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn startup_rejects_empty_or_oversized_html_before_configuring() -> Result<()> {
+    for invalid in [String::new(), "é".repeat(MAX_EMBEDDED_UI_BYTES / 2 + 1)] {
+        let (process, state, _shutdown) = peer_with(false, |mut peer| {
+            peer.embedded_ui = Some(invalid);
+            server::plugin(peer)
+        })
+        .await?;
+        let Err(error) = start(process).await else {
+            bail!("invalid embedded UI unexpectedly allowed startup");
+        };
+        assert!(error.to_string().contains("embedded plugin UI"));
+        assert!(!state.configured.load(Ordering::Relaxed));
+    }
+    Ok(())
 }
 
 #[test]
